@@ -325,7 +325,24 @@ class RdtBuffer:
         Follow putNext: take the Condition, wait_for the state you need, change
         it, notify_all, release.
         """
-        raise NotImplementedError
+        with self.cv: #get the mutex
+            ready = self.cv.wait_for(lambda: self.slots[self.base % self.size] is not None or self.closed, timeout) #wait for either, base's slot is taken or the buffer is closed, timeout
+
+            if not ready:
+                return None #timeout return None
+
+            index = self.base % self.size #get the segment index
+            seg = self.slots[index] #put it in
+
+            if seg is None: #return None if buffer is closed
+                return None
+
+            self.slots[index] = None  
+            self.base += 1
+
+            self.cv.notify_all() #boardcast
+
+            return seg
 
     def putSeqNum(self, seg, index):
         """Place a segment at a logical index that may be ahead of `base`.
@@ -346,7 +363,20 @@ class RdtBuffer:
         rdtReceiver.py. Placing a segment at the wrong index is therefore not a
         local mistake: it delivers the file in the wrong order.
         """
-        raise NotImplementedError
+        with self.cv: # get the mutex
+            if not (self.base <= index < self.base + self.size):   #
+                return False
+
+            slot = index % self.size
+
+            if self.slots[slot] is not None: # check the slot is not occupied
+                return False
+
+            self.slots[slot] = seg           # put it in
+            self.next = max(self.next, index + 1)
+            self.cv.notify_all()
+
+            return True
 
     def markAcked(self, index):
         """Flag the segment at `index`, then slide base past a run of acked slots.
@@ -367,7 +397,31 @@ class RdtBuffer:
         which is why one call can free several slots and wake an application
         thread that has been blocked in putNext.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not (self.base <= index < self.next):
+                return False
+
+            slot = index % self.size
+            seg = self.slots[slot]
+
+            if seg is None:
+                return False
+
+            seg.acked = True  # Mark the ACK
+
+            while self.base < self.next:
+                base_slot = self.base % self.size
+                base_seg = self.slots[base_slot]
+
+                if base_seg is None or not base_seg.acked:
+                    break
+
+                self.slots[base_slot] = None
+                self.base += 1
+
+            self.cv.notify_all()
+
+            return True
 
 
 # ============================================================================
