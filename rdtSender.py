@@ -145,20 +145,34 @@ class Sender:
 
                             if ack.flags == segment.FLAG_ACK:
                                 if base <= ack.ackNum < self.sentNext:
-                                    self.buf.markAcked(ack.ackNum)
-                                    self.deadline = None
+                                    for index in range(base, ack.ackNum + 1):    # Task 2
+                                        self.buf.markAcked(index)                
+                                    with self.buf.cv:
+                                        base = self.buf.base
+
+                                    if base < self.sentNext:
+                                        self.deadline = time.monotonic() + config.RTO_INIT
+                                    else:
+                                        self.deadline = None
 
                     with self.buf.cv:
                         base = self.buf.base
 
                     if (self.deadline is not None and time.monotonic() >= self.deadline):
-                        seg = self.buf.get(base)
+                        if base < self.sentNext:
+                            seg = self.buf.get(base)
 
-                        if seg is not None and base < self.sentNext:
-                            segment.traceTimeout(seg.seqNum, base, self.sentNext)
-                            self.sock.sendto(seg.pack(), self.channelAddr)
-                            segment.traceSend(seg, base, self.sentNext, config.WINDOW)
-                            self.deadline = (time.monotonic() + config.RTO_INIT)
+                            if seg is not None:
+                                segment.traceTimeout(seg.seqNum, base, self.sentNext)
+
+                            for index in range(base, self.sentNext):
+                                seg = self.buf.get(index)
+
+                                if seg is not None:
+                                    self.sock.sendto(seg.pack(), self.channelAddr)
+                                    segment.traceSend(seg, base, self.sentNext, config.WINDOW)
+
+                            self.deadline = time.monotonic() + config.RTO_INIT
 
         self.thread = threading.Thread(target=networkLoop, daemon=True)
         self.thread.start()
