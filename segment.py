@@ -1,4 +1,4 @@
-# Name: <your full name> (<your student number>), <partner> (<their number>)
+# Name: Kaiwen Tao (301551216), <partner> (<their number>)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it
@@ -21,7 +21,7 @@ import config
 # Set this to your Canvas group number before you run anything else. It is the
 # seed for every run you report, and channel.py reads it from this file, so the
 # three programs can never disagree about it.
-SEED = 0
+SEED = 47
 
 HEADER = "!IIBxHHH"  # seqNum, ackNum, flags, pad, checksum, rcvWin, length
 HEADER_LEN = struct.calcsize(HEADER)
@@ -44,7 +44,19 @@ def checksum(data):
     Running this over a whole datagram exactly as received, checksum field
     included, gives zero if and only if nothing changed in transit.
     """
-    raise NotImplementedError
+    if len(data) % 2 != 0:
+        data += b"\x00"    #if it's odd len data -> add a 0x00 behind for checksum
+    
+    u16b_word = 0  #original data in 8 bit, 1 bytes, turn it to 16 bits
+    
+    for i in range(0, len(data), 2):
+        word = (data[i] << 8) | data[i + 1]  # 0x61 and 0x62, now = 0x6162
+        u16b_word += word
+    
+    while (u16b_word >> 16):
+        u16b_word = (u16b_word & 0xFFFF) + (u16b_word >> 16) #checksum calculation
+    
+    return (~u16b_word) & 0xFFFF #one's complement
 
 
 class RDTSegment:
@@ -97,7 +109,21 @@ class RDTSegment:
         a damaged length field is a corruption, and the two are otherwise
         indistinguishable.
         """
-        raise NotImplementedError
+        if (checksum(data) != 0):
+            return "checksum"
+        
+        if len(data) < HEADER_LEN:
+            return "length"
+
+        _, _, flags, _, _, length = struct.unpack(HEADER, data[:HEADER_LEN]) #take the data's flags and payload length into variables
+        
+        if (flags & FLAG_RESERVED): 
+            return "flags"
+
+        if (length != len(data) - HEADER_LEN):
+            return "length"
+
+        return None
 
     @property
     def isAck(self):
