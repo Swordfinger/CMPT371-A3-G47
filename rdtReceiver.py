@@ -1,4 +1,4 @@
-# Name: Kaiwen Tao (301551216), <partner> (<their number>)
+# Name: Kaiwen Tao (301551216), Damon Yiu (301583753)
 """The receiving half of the protocol: Go-Back-N and Selective Repeat.
 
 Go-Back-N keeps a receive window of one and buffers nothing. Selective Repeat
@@ -22,7 +22,7 @@ from segment import RDTSegment, RdtBuffer
 
 
 class Receiver:
-    """One direction of a connection, from the channel into the application.
+    """One direction of a connection, from the channel into twhe application.
 
     Two threads. The network thread you start in start() owns the socket and
     decides what to do with each arriving segment; the application thread calls
@@ -57,6 +57,10 @@ class Receiver:
         self.running = True
         self.thread = None
 
+        self.finLock = threading.Lock()
+        self.finReceived = False
+        self.finAckSentAt = None
+
     def start(self):
         """Start the network thread.
 
@@ -77,7 +81,6 @@ class Receiver:
 
         def networkLoop():
             while self.running:
-
                 try:
                     data, addr = self.sock.recvfrom(65535)
 
@@ -91,10 +94,7 @@ class Receiver:
                 reason = RDTSegment.validate(data)
 
                 if reason is not None:
-                    seqNum = (int.from_bytes(data[:4], "big")
-                              if len(data) >= 4 
-                              else -1
-                            )
+                    seqNum = int.from_bytes(data[:4], "big") if len(data) >= 4 else -1
 
                     if reason == "checksum":
                         segment.traceCorrupt(seqNum)
@@ -112,18 +112,64 @@ class Receiver:
 
                 segment.traceRecv(seg, base, nextSeq, win)
 
-                # Only handle data segments for Task 1
+                rcvBase = self.buf.firstEmpty()
+
+                # Task 4: Handle FIN segments
+                if seg.flags == segment.FLAG_FIN:
+                    if seg.seqNum == segment.mask(rcvBase):
+                        self.buf.close()
+                        with self.buf.cv:
+                            base = self.buf.base
+                            nextSeq = self.buf.next
+                            win = self.buf.freeSlots()
+
+                        finAck = RDTSegment(
+                            ackNum=seg.seqNum,
+                            flags=segment.FLAG_ACK | segment.FLAG_FIN,
+                            rcvWin=win,
+                        )
+
+                        try:
+                            self.sock.sendto(finAck.pack(), self.channelAddr)
+                        except OSError:
+                            self.running = False
+                            return
+
+                        segment.traceSend(finAck, base, nextSeq, win)
+                        with self.finLock:
+                            self.finReceived = True
+                            self.finAckSentAt = time.monotonic()
+                    else:
+                        segment.traceDrop(seg.seqNum, "window")
+                        if rcvBase > 0:
+                            with self.buf.cv:
+                                base = self.buf.base
+                                nextSeq = self.buf.next
+                                win = self.buf.freeSlots()
+
+                            ack = RDTSegment(
+                                ackNum=segment.mask(rcvBase - 1),
+                                flags=segment.FLAG_ACK,
+                                rcvWin=win,
+                            )
+
+                            try:
+                                self.sock.sendto(ack.pack(), self.channelAddr)
+                            except OSError:
+                                self.running = False
+                                return
+
+                            segment.traceSend(ack, base, nextSeq, win)
+                    continue
+
                 if seg.flags != 0:
                     segment.traceDrop(seg.seqNum, "flags")
                     continue
 
-                rcvBase = self.buf.firstEmpty()
-
+                # Handle regular data segments
                 if seg.seqNum == segment.mask(rcvBase):
-
                     if not self.buf.putSeqNum(seg, rcvBase):
                         segment.traceDrop(seg.seqNum, "window")
-
                 else:
                     segment.traceDrop(seg.seqNum, "window")
 
@@ -136,8 +182,12 @@ class Receiver:
                 if rcvBase == 0:
                     continue
 
-                ack = RDTSegment(ackNum=segment.mask(rcvBase - 1), flags=segment.FLAG_ACK, rcvWin=win)
-                
+                ack = RDTSegment(
+                    ackNum=segment.mask(rcvBase - 1),
+                    flags=segment.FLAG_ACK,
+                    rcvWin=win,
+                )
+
                 try:
                     self.sock.sendto(ack.pack(), self.channelAddr)
                 except OSError:
@@ -176,8 +226,34 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
-        raise NotImplementedError
+        timeWait = max(2 * config.RTO_INIT, 0.5)
+        deadline = time.monotonic() + IDLE_EXIT
 
+        # wait until order FIN arrives
+        while self.running:
+            with self.finLock:
+                received = self.finReceived
+            if received:
+                break
+            if time.monotonic() >= deadline:  # timeout
+                self.running = False
+                if self.thread is not None:
+                    self.thread.join(timeout=0.1)
+                return False
+            time.sleep(0.01)
+
+        # stay alive for timeWait seconds after sending the FIN ACK, to handle any retransmissions
+        while self.running:
+            with self.finLock:
+                lastSent = self.finAckSentAt
+            if lastSent is not None and (time.monotonic() - lastSent) >= timeWait:
+                break
+            time.sleep(0.01)
+        
+        self.running = False
+        if self.thread is not None:
+            self.thread.join(timeout=0.1)
+        return True
 
 # ============================================================================
 # GIVEN - do not modify anything below this line.
@@ -188,15 +264,24 @@ class Receiver:
 # project is teaching, so it is handed to you rather than assigned.
 # ============================================================================
 
+
 def parseArgs(argv):
     ap = argparse.ArgumentParser(description="CMPT 371 Project 3 - RDT receiver")
-    ap.add_argument("--channel", type=int, required=True,
-                    help="the port channel.py printed for the receiver side")
+    ap.add_argument(
+        "--channel",
+        type=int,
+        required=True,
+        help="the port channel.py printed for the receiver side",
+    )
     ap.add_argument("--out", required=True, help="write the received file here")
     ap.add_argument("--protocol", default="gbn", choices=("gbn", "sr"))
     ap.add_argument("--trace", default=None, help="write the event log here")
-    ap.add_argument("--slow", type=int, default=0,
-                    help="milliseconds the application spends on each segment")
+    ap.add_argument(
+        "--slow",
+        type=int,
+        default=0,
+        help="milliseconds the application spends on each segment",
+    )
     return ap.parse_args(argv)
 
 
@@ -232,8 +317,11 @@ def application(receiver, outPath, slowMs, progress):
 
 def main(argv=None):
     args = parseArgs(argv if argv is not None else sys.argv[1:])
-    if (not isinstance(segment.SEED, int) or isinstance(segment.SEED, bool)
-            or segment.SEED <= 0):
+    if (
+        not isinstance(segment.SEED, int)
+        or isinstance(segment.SEED, bool)
+        or segment.SEED <= 0
+    ):
         sys.exit("set SEED at the top of segment.py to your Canvas group number")
     segment.traceOpen(args.trace)
 
@@ -248,9 +336,9 @@ def main(argv=None):
     # Whatever was delivered has already been written, and the grading script
     # compares the file, so exiting here loses nothing that was received.
     progress = [time.monotonic()]
-    worker = threading.Thread(target=application,
-                              args=(receiver, args.out, args.slow, progress),
-                              daemon=True)
+    worker = threading.Thread(
+        target=application, args=(receiver, args.out, args.slow, progress), daemon=True
+    )
     worker.start()
     while worker.is_alive():
         worker.join(timeout=0.25)
