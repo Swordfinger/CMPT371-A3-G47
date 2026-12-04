@@ -1,4 +1,4 @@
-# Name: Kaiwen Tao (301551216), <partner> (<their number>)
+# Name: Kaiwen Tao (301551216), Damon Yiu (301583753)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
@@ -141,9 +141,13 @@ class Sender:
 
                         else:
                             ack = RDTSegment.unpack(data)
-                            segment.traceRecv(ack, base, self.sentNext, config.WINDOW)
 
                             if ack.flags == segment.FLAG_ACK:
+                                self.rcvWin = ack.rcvWin
+                                effWin = min(config.WINDOW, self.rcvWin)
+                                self.buf.setLimit(effWin)
+                                segment.traceRecv(ack, base, self.sentNext, effWin)
+
                                 if base <= ack.ackNum < self.sentNext:
                                     for index in range(base, ack.ackNum + 1):    # Task 2
                                         self.buf.markAcked(index)                
@@ -154,6 +158,8 @@ class Sender:
                                         self.deadline = time.monotonic() + config.RTO_INIT
                                     else:
                                         self.deadline = None
+                            else:
+                                segment.traceRecv(ack, base, self.sentNext, min(config.WINDOW, self.rcvWin))
 
                     with self.buf.cv:
                         base = self.buf.base
@@ -170,7 +176,8 @@ class Sender:
 
                                 if seg is not None:
                                     self.sock.sendto(seg.pack(), self.channelAddr)
-                                    segment.traceSend(seg, base, self.sentNext, config.WINDOW)
+                                    segment.traceSend(seg, base, self.sentNext, min(config.WINDOW, self.rcvWin))
+
 
                             self.deadline = time.monotonic() + config.RTO_INIT
 
@@ -196,24 +203,37 @@ class Sender:
 
         seg = RDTSegment(seqNum=segment.mask(index), flags=0, payload=payload) # Build the data segment
 
-        if not self.buf.putNext(seg):
-            return False
+        while True:
+            with self.lock:
+                if not self.running:    
+                    return False
+            
+            if self.buf.putNext(seg, timeout=config.PERSIST):
+                break
 
+            with self.lock:
+                if not self.running:    
+                    return False
+
+                if self.rcvWin == 0 and self.buf.outstanding() == 0:
+                    if not self.buf.putNext(seg, force=True):
+                        return False
+                    break
+            
         with self.lock:
             if not self.running:
                 return False
 
             self.sock.sendto(seg.pack(), self.channelAddr)
-
             self.sentNext += 1
 
             with self.buf.cv:
                 base = self.buf.base
 
-            segment.traceSend(seg, base, self.sentNext, config.WINDOW)
+            segment.traceSend(seg, base, self.sentNext, min(config.WINDOW, self.rcvWin))
 
             if self.deadline is None:
-                self.deadline = time.monotonic() + config.RTO_INIT
+                self.deadline = time.monotonic() + config.RTO_INIT        
 
         return True
 

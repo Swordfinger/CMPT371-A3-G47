@@ -1,4 +1,4 @@
-# Name: Kaiwen Tao (301551216), <partner> (<their number>)
+# Name: Kaiwen Tao (301551216), Damon Yiu (301583753)
 """The receiving half of the protocol: Go-Back-N and Selective Repeat.
 
 Go-Back-N keeps a receive window of one and buffers nothing. Selective Repeat
