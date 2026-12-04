@@ -73,6 +73,7 @@ class Sender:
         # Protocol state
         self.deadline = None
         self.rcvWin = config.RCV_BUF
+        self.buf.setLimit(min(config.WINDOW, self.rcvWin))
         self.sentNext = 0
 
         # Mutexes
@@ -81,6 +82,11 @@ class Sender:
         # Network threads
         self.running = True
         self.thread = None
+
+        # Connection teardown tracking
+        self.finSeq = None
+        self.finAcked = False
+        self.retransmitCount = 0
 
     def start(self):
         """Start the network thread.
@@ -141,7 +147,19 @@ class Sender:
                         else:
                             ack = RDTSegment.unpack(data)
 
-                            if ack.flags == segment.FLAG_ACK:
+                            if ack.flags == (segment.FLAG_ACK | segment.FLAG_FIN):
+                                segment.traceRecv(
+                                    ack,
+                                    base,
+                                    self.sentNext,
+                                    min(config.WINDOW, self.rcvWin),
+                                )
+                                if (
+                                    self.finSeq is not None
+                                    and ack.ackNum == self.finSeq
+                                ):
+                                    self.finAcked = True
+                            elif ack.flags == segment.FLAG_ACK:
                                 # save how much room the receiver has for us, and size our buffer
                                 self.rcvWin = ack.rcvWin
                                 effWin = min(config.WINDOW, self.rcvWin)
@@ -149,6 +167,7 @@ class Sender:
                                 segment.traceRecv(ack, base, self.sentNext, effWin)
 
                                 if base <= ack.ackNum < self.sentNext:
+                                    self.retransmitCount = 0
                                     for index in range(base, ack.ackNum + 1):  # Task 2
                                         self.buf.markAcked(index)
                                     with self.buf.cv:
@@ -174,12 +193,21 @@ class Sender:
 
                     if self.deadline is not None and time.monotonic() >= self.deadline:
                         if base < self.sentNext:
+                            self.retransmitCount += 1
+                            if self.retransmitCount > 15:
+                                self.failed = "max retransmissions exceeded"
+                                self.running = False
+                                self.buf.close()
+                                return
+
                             seg = self.buf.get(base)
 
                             if seg is not None:
                                 segment.traceTimeout(seg.seqNum, base, self.sentNext)
 
-                            for index in range(base, self.sentNext):
+                            effWin = min(config.WINDOW, self.rcvWin)
+                            endIdx = min(self.sentNext, base + max(effWin, 1))
+                            for index in range(base, endIdx):
                                 seg = self.buf.get(index)
 
                                 if seg is not None:
@@ -188,7 +216,7 @@ class Sender:
                                         seg,
                                         base,
                                         self.sentNext,
-                                        min(config.WINDOW, self.rcvWin),
+                                        effWin,
                                     )
 
                             self.deadline = time.monotonic() + config.RTO_INIT
@@ -263,8 +291,67 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        raise NotImplementedError
 
+        # wait for any outstanding data to be acknowledged, or timeout
+        dataDeadline = time.monotonic() + max(10 * config.RTO_INIT, 3.0)
+        while True:
+            with self.lock:
+                if not self.running:
+                    return False
+                nextIdx = self.sentNext
+            with self.buf.cv:
+                base = self.buf.base
+            if base >= nextIdx:
+                break
+            if time.monotonic() >= dataDeadline:
+                with self.lock:
+                    self.running = False
+                if self.thread is not None:
+                    self.thread.join(timeout=0.1)
+                return False
+            time.sleep(0.01)
+
+        # build and send the FIN segment
+        with self.lock:
+            self.finSeq = segment.mask(self.sentNext)
+            finSeg = RDTSegment(seqNum=self.finSeq, flags=segment.FLAG_FIN)
+            with self.buf.cv:
+                base = self.buf.base
+            win = min(config.WINDOW, self.rcvWin)
+            self.sock.sendto(finSeg.pack(), self.channelAddr)
+            segment.traceSend(finSeg, base, self.sentNext, win)
+
+        # retransmit the FIN until acknowledged
+        maxRetransmits = 10
+        for attempt in range(maxRetransmits):
+            finDeadline = time.monotonic() + config.RTO_INIT
+            while time.monotonic() < finDeadline:
+                with self.lock:
+                    if self.finAcked:
+                        self.running = False
+                        break
+                    if not self.running:
+                        return False
+                time.sleep(0.01)
+
+            with self.lock:
+                if self.finAcked or not self.running:
+                    break
+                # timed out waiting for FIN ACK
+                with self.buf.cv:
+                    base = self.buf.base
+                win = min(config.WINDOW, self.rcvWin)
+                segment.traceTimeout(self.finSeq, base, self.sentNext)
+                self.sock.sendto(finSeg.pack(), self.channelAddr)
+                segment.traceSend(finSeg, base, self.sentNext, win)
+
+        with self.lock:
+            acked = self.finAcked
+            self.running = False
+
+        if self.thread is not None:
+            self.thread.join(timeout=0.1)
+        return acked
 
 # ============================================================================
 # GIVEN - do not modify anything below this line.
