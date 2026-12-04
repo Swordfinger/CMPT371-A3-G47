@@ -120,7 +120,6 @@ class Sender:
                     return
 
                 with self.lock:
-
                     with self.buf.cv:
                         base = self.buf.base
 
@@ -130,7 +129,7 @@ class Sender:
                         if reason is not None:
                             ackNum = (
                                 int.from_bytes(data[4:8], "big")
-                                if len(data) >= 8 
+                                if len(data) >= 8
                                 else -1
                             )
 
@@ -143,28 +142,37 @@ class Sender:
                             ack = RDTSegment.unpack(data)
 
                             if ack.flags == segment.FLAG_ACK:
+                                # save how much room the receiver has for us, and size our buffer
                                 self.rcvWin = ack.rcvWin
                                 effWin = min(config.WINDOW, self.rcvWin)
                                 self.buf.setLimit(effWin)
                                 segment.traceRecv(ack, base, self.sentNext, effWin)
 
                                 if base <= ack.ackNum < self.sentNext:
-                                    for index in range(base, ack.ackNum + 1):    # Task 2
-                                        self.buf.markAcked(index)                
+                                    for index in range(base, ack.ackNum + 1):  # Task 2
+                                        self.buf.markAcked(index)
                                     with self.buf.cv:
                                         base = self.buf.base
 
                                     if base < self.sentNext:
-                                        self.deadline = time.monotonic() + config.RTO_INIT
+                                        self.deadline = (
+                                            time.monotonic() + config.RTO_INIT
+                                        )
                                     else:
                                         self.deadline = None
                             else:
-                                segment.traceRecv(ack, base, self.sentNext, min(config.WINDOW, self.rcvWin))
+                                # If the segment is not an ACK, we ignore it
+                                segment.traceRecv(
+                                    ack,
+                                    base,
+                                    self.sentNext,
+                                    min(config.WINDOW, self.rcvWin),
+                                )
 
                     with self.buf.cv:
                         base = self.buf.base
 
-                    if (self.deadline is not None and time.monotonic() >= self.deadline):
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
                         if base < self.sentNext:
                             seg = self.buf.get(base)
 
@@ -176,8 +184,12 @@ class Sender:
 
                                 if seg is not None:
                                     self.sock.sendto(seg.pack(), self.channelAddr)
-                                    segment.traceSend(seg, base, self.sentNext, min(config.WINDOW, self.rcvWin))
-
+                                    segment.traceSend(
+                                        seg,
+                                        base,
+                                        self.sentNext,
+                                        min(config.WINDOW, self.rcvWin),
+                                    )
 
                             self.deadline = time.monotonic() + config.RTO_INIT
 
@@ -196,44 +208,52 @@ class Sender:
         config.PERSIST seconds, transmit anyway.
         """
         with self.lock:
-            if not self.running:    
+            if not self.running:
                 return False
 
             index = self.sentNext
 
-        seg = RDTSegment(seqNum=segment.mask(index), flags=0, payload=payload) # Build the data segment
+        seg = RDTSegment(
+            seqNum=segment.mask(index), flags=0, payload=payload
+        )  # Build the data segment
 
+        # keep trying to put the segment in our send buffer until there is room
         while True:
             with self.lock:
-                if not self.running:    
+                if not self.running:
                     return False
-            
+
+            # try to put the segment in the buffer with a timeout of config.PERSIST seconds
             if self.buf.putNext(seg, timeout=config.PERSIST):
                 break
 
             with self.lock:
-                if not self.running:    
+                if not self.running:
                     return False
 
+                # if the receiver's window is zero and there are no outstanding segments,
+                # we need to force the segment into the buffer
                 if self.rcvWin == 0 and self.buf.outstanding() == 0:
                     if not self.buf.putNext(seg, force=True):
                         return False
                     break
-            
+
         with self.lock:
             if not self.running:
                 return False
 
+            # send the segment and update the sentNext index
             self.sock.sendto(seg.pack(), self.channelAddr)
             self.sentNext += 1
 
             with self.buf.cv:
                 base = self.buf.base
 
+            # log send with current window size
             segment.traceSend(seg, base, self.sentNext, min(config.WINDOW, self.rcvWin))
 
             if self.deadline is None:
-                self.deadline = time.monotonic() + config.RTO_INIT        
+                self.deadline = time.monotonic() + config.RTO_INIT
 
         return True
 
@@ -254,10 +274,15 @@ class Sender:
 # teaching, so it is handed to you rather than assigned.
 # ============================================================================
 
+
 def parseArgs(argv):
     ap = argparse.ArgumentParser(description="CMPT 371 Project 3 - RDT sender")
-    ap.add_argument("--channel", type=int, required=True,
-                    help="the port channel.py printed for the sender side")
+    ap.add_argument(
+        "--channel",
+        type=int,
+        required=True,
+        help="the port channel.py printed for the sender side",
+    )
     ap.add_argument("--in", dest="inPath", required=True, help="file to send")
     ap.add_argument("--protocol", default="gbn", choices=("gbn", "sr"))
     ap.add_argument("--trace", default=None, help="write the event log here")
@@ -276,8 +301,11 @@ def openSocket():
 
 def main(argv=None):
     args = parseArgs(argv if argv is not None else sys.argv[1:])
-    if (not isinstance(segment.SEED, int) or isinstance(segment.SEED, bool)
-            or segment.SEED <= 0):
+    if (
+        not isinstance(segment.SEED, int)
+        or isinstance(segment.SEED, bool)
+        or segment.SEED <= 0
+    ):
         sys.exit("set SEED at the top of segment.py to your Canvas group number")
     segment.traceOpen(args.trace)
 
@@ -286,7 +314,7 @@ def main(argv=None):
     sender = Sender(sock, (config.HOST, args.channel), args.protocol)
     sender.start()
     for i in range(0, len(data), config.MSS):
-        if not sender.send(data[i:i + config.MSS]):
+        if not sender.send(data[i : i + config.MSS]):
             break
     try:
         ok = sender.close()
@@ -299,8 +327,10 @@ def main(argv=None):
         ok = True
     sock.close()
     if not ok:
-        print("transfer failed: %s" % (getattr(sender, "failed", None) or "unknown"),
-              file=sys.stderr)
+        print(
+            "transfer failed: %s" % (getattr(sender, "failed", None) or "unknown"),
+            file=sys.stderr,
+        )
     sys.exit(0 if ok else 1)
 
 
