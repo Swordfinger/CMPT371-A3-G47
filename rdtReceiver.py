@@ -53,6 +53,7 @@ class Receiver:
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
+        self.window = segment.checkWindow(protocol)
         self.buf = RdtBuffer(config.RCV_BUF)
         self.running = True
         self.thread = None
@@ -162,8 +163,52 @@ class Receiver:
                             segment.traceSend(ack, base, nextSeq, win)
                     continue
 
+                with self.finLock:
+                    if self.finReceived:
+                        segment.traceDrop(seg.seqNum, "window")
+                        continue
+
                 if seg.flags != 0:
                     segment.traceDrop(seg.seqNum, "flags")
+                    continue
+
+                if self.protocol == "sr":
+
+                    if segment.inWindow(seg.seqNum, rcvBase, self.window):
+                        index = rcvBase + ((seg.seqNum - rcvBase) % segment.space())
+
+                        if self.buf.get(index) is not None:
+                            segment.traceDrop(seg.seqNum, "dup")
+
+                        elif not self.buf.putSeqNum(seg, index):
+                            segment.traceDrop(seg.seqNum, "window")
+                            continue
+
+                    elif segment.inWindow(
+                        seg.seqNum,
+                        rcvBase - min(rcvBase, self.window),
+                        min(rcvBase, self.window)
+                    ):
+                        segment.traceDrop(seg.seqNum, "dup")
+
+                    else:
+                        segment.traceDrop(seg.seqNum, "window")
+                        continue
+
+                    with self.buf.cv:
+                        base = self.buf.base
+                        nextSeq = self.buf.next
+                        win = self.buf.freeSlots()
+
+                    ack = RDTSegment(ackNum=segment.mask(seg.seqNum), flags=segment.FLAG_ACK, rcvWin=win,)
+
+                    try:
+                        self.sock.sendto(ack.pack(), self.channelAddr)
+                    except OSError:
+                        self.running = False
+                        return
+
+                    segment.traceSend(ack, base, nextSeq, win)
                     continue
 
                 # Handle regular data segments
@@ -250,10 +295,15 @@ class Receiver:
                 break
             time.sleep(0.01)
         
+        with self.finLock:
+            ok = self.running and self.finReceived
+
         self.running = False
+
         if self.thread is not None:
             self.thread.join(timeout=0.1)
-        return True
+
+        return ok
 
 # ============================================================================
 # GIVEN - do not modify anything below this line.

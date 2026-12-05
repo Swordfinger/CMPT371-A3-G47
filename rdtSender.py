@@ -68,12 +68,13 @@ class Sender:
         self.protocol = protocol
 
         # Sender buffer
-        self.buf = RdtBuffer(config.WINDOW)
+        self.window = segment.checkWindow(protocol)
+        self.buf = RdtBuffer(self.window)
 
         # Protocol state
         self.deadline = None
         self.rcvWin = config.RCV_BUF
-        self.buf.setLimit(min(config.WINDOW, self.rcvWin))
+        self.buf.setLimit(min(self.window, self.rcvWin))
         self.sentNext = 0
 
         # Mutexes
@@ -166,19 +167,29 @@ class Sender:
                                 self.buf.setLimit(effWin)
                                 segment.traceRecv(ack, base, self.sentNext, effWin)
 
-                                if base <= ack.ackNum < self.sentNext:
-                                    self.retransmitCount = 0
-                                    for index in range(base, ack.ackNum + 1):  # Task 2
-                                        self.buf.markAcked(index)
-                                    with self.buf.cv:
-                                        base = self.buf.base
+                                if segment.inWindow(ack.ackNum, base, self.sentNext - base):
+                                    ackIndex = base + ((ack.ackNum - base) % segment.space())
 
-                                    if base < self.sentNext:
-                                        self.deadline = (
-                                            time.monotonic() + config.RTO_INIT
-                                        )
-                                    else:
-                                        self.deadline = None
+                                    if self.protocol == "gbn":
+                                        self.retransmitCount = 0
+
+                                        for index in range(base, ackIndex + 1):
+                                            self.buf.markAcked(index)
+
+                                        with self.buf.cv:
+                                            base = self.buf.base
+
+                                        if base < self.sentNext:
+                                            self.deadline = (time.monotonic() + config.RTO_INIT)
+                                        else:
+                                            self.deadline = None
+
+                                    elif self.protocol == "sr":
+                                        seg = self.buf.get(ackIndex)
+
+                                        if seg is not None and not seg.acked:
+                                            seg.deadline = None
+                                            self.buf.markAcked(ackIndex)
                             else:
                                 # If the segment is not an ACK, we ignore it
                                 segment.traceRecv(
@@ -191,7 +202,7 @@ class Sender:
                     with self.buf.cv:
                         base = self.buf.base
 
-                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                    if self.protocol == "gbn" and self.deadline is not None and time.monotonic() >= self.deadline:
                         if base < self.sentNext:
                             self.retransmitCount += 1
                             if self.retransmitCount > 15:
@@ -205,9 +216,8 @@ class Sender:
                             if seg is not None:
                                 segment.traceTimeout(seg.seqNum, base, self.sentNext)
 
-                            effWin = min(config.WINDOW, self.rcvWin)
-                            endIdx = min(self.sentNext, base + max(effWin, 1))
-                            for index in range(base, endIdx):
+                            effWin = min(self.window, self.rcvWin)
+                            for index in range(base, self.sentNext):
                                 seg = self.buf.get(index)
 
                                 if seg is not None:
@@ -220,6 +230,32 @@ class Sender:
                                     )
 
                             self.deadline = time.monotonic() + config.RTO_INIT
+
+                    if self.protocol == "sr":
+                        now = time.monotonic()
+
+                        for index in range(base, self.sentNext):
+                            seg = self.buf.get(index)
+
+                            if seg is None or seg.acked:
+                                continue
+
+                            if seg.deadline is None:
+                                continue
+
+                            if now >= seg.deadline:
+                                seg.retries += 1
+
+                                if seg.retries > 15:
+                                    self.failed = "max retransmissions exceeded"
+                                    self.running = False
+                                    self.buf.close()
+                                    return
+
+                                segment.traceTimeout(seg.seqNum, base, self.sentNext)
+                                self.sock.sendto(seg.pack(), self.channelAddr)
+                                segment.traceSend(seg,base,self.sentNext,min(self.window, self.rcvWin),)
+                                seg.deadline = (time.monotonic() + config.RTO_INIT)
 
         self.thread = threading.Thread(target=networkLoop, daemon=True)
         self.thread.start()
@@ -280,8 +316,17 @@ class Sender:
             # log send with current window size
             segment.traceSend(seg, base, self.sentNext, min(config.WINDOW, self.rcvWin))
 
-            if self.deadline is None:
-                self.deadline = time.monotonic() + config.RTO_INIT
+            if self.protocol == "gbn":
+                if self.deadline is None:
+                    self.deadline = (
+                        time.monotonic() + config.RTO_INIT
+                    )
+
+            elif self.protocol == "sr":
+                seg.retries = 0
+                seg.deadline = (
+                    time.monotonic() + config.RTO_INIT
+                )
 
         return True
 
@@ -323,7 +368,7 @@ class Sender:
 
         # retransmit the FIN until acknowledged
         maxRetransmits = 10
-        for attempt in range(maxRetransmits):
+        for attempt in range(maxRetransmits + 1):
             finDeadline = time.monotonic() + config.RTO_INIT
             while time.monotonic() < finDeadline:
                 with self.lock:
@@ -336,6 +381,8 @@ class Sender:
 
             with self.lock:
                 if self.finAcked or not self.running:
+                    break
+                if attempt == maxRetransmits:
                     break
                 # timed out waiting for FIN ACK
                 with self.buf.cv:
