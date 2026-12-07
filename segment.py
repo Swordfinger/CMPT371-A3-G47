@@ -1,4 +1,4 @@
-# Name: Kaiwen Tao (301551216), Damon Yiu (301583753)
+# Name: Kaiwen Tao (301551216), Damon Yiu (301583753), Simon Lee (301428345)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it

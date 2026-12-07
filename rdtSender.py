@@ -1,4 +1,4 @@
-# Name: Kaiwen Tao (301551216), Damon Yiu (301583753)
+# Name: Kaiwen Tao (301551216), Damon Yiu (301583753), Simon Lee (301428345)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
